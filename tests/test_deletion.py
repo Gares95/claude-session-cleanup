@@ -187,7 +187,7 @@ class SavedPlanTests(DeletionCase):
         self.assertNotIn("Private title", text)
         self.assertNotIn("private prompt text", text)
         document = json.loads(text)
-        self.assertEqual(("claude-session-cleanup-plan", 1, "saved"),
+        self.assertEqual(("claude-session-cleanup-plan", 2, "saved"),
                          (document["format"], document["version"], document["state"]["status"]))
         self.assertEqual([sid], [g["group_id"] for g in document["groups"]])
         kinds = {t["path"].split("/")[0] for t in document["groups"][0]["targets"]}

@@ -12,8 +12,10 @@ from support import IsolatedTestCase, allow_processes, snapshot_tree
 
 DAY = dt.timedelta(days=1)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(ROOT, "contract", "preview-v2.schema.json"), encoding="utf-8") as _handle:
+    SCHEMA = json.load(_handle)  # previews follow draft contract version 2
 with open(os.path.join(ROOT, "contract", "preview-v1.schema.json"), encoding="utf-8") as _handle:
-    SCHEMA = json.load(_handle)
+    SCHEMA_V1 = json.load(_handle)
 
 
 class ArgumentTests(IsolatedTestCase):
@@ -26,7 +28,7 @@ class ArgumentTests(IsolatedTestCase):
         return err.getvalue()
 
     def test_a_selector_is_required(self) -> None:
-        self.assertIn("at least one of --older-than or --keep-latest", self.usage_error())
+        self.assertIn("a selector is required: --all, --older-than DURATION, or --keep-latest N", self.usage_error())
 
     def test_invalid_values_are_rejected(self) -> None:
         for args in (("--older-than", "0d"), ("--older-than", "7"), ("--older-than", "1w"),
@@ -83,7 +85,7 @@ class OutputTests(IsolatedTestCase):
 
     def test_contract_envelope(self) -> None:
         report = self.run_json("--older-than", "30d")
-        self.assertEqual(("session-cleanup/preview", 1, "claude-code", "preview", False),
+        self.assertEqual(("session-cleanup/preview", 2, "claude-code", "preview", False),
                          (report["schema"], report["schema_version"], report["agent"], report["mode"],
                           report["changes_made"]))
         actions = report["capabilities"]["actions"]

@@ -21,6 +21,8 @@ from .render import render_apply, render_text, to_json
 from .report import build_report
 
 DURATION_RE = re.compile(r"([1-9][0-9]{0,5})([hd])\Z")
+ZERO_AGE_RE = re.compile(r"0+[hd]?\Z")
+USE_ALL_HINT = "to select every eligible conversation, use --all instead"
 MAX_DURATION = dt.timedelta(days=36500)
 
 DESCRIPTION = """\
@@ -37,6 +39,12 @@ Code. There is no archive, quarantine, or restore.
 
 EPILOG = """\
 policy semantics (shared contract with codex-session-cleanup, contract/SPEC.md):
+  Choose --all, or --older-than and/or --keep-latest. --all cannot be
+  combined with the other two.
+  --all selects every eligible root group in the chosen project scope. It
+  decides how much is selected, not where: --project current (the default)
+  or --project all decides where. Protected and excluded groups are never
+  selected, and nothing outside the scope is considered.
   --older-than and --keep-latest combine with intersection: a group is
   selected only if it is older than the cutoff AND outside the latest N.
   A group's last activity is the newest evidence across its transcripts,
@@ -45,32 +53,39 @@ policy semantics (shared contract with codex-session-cleanup, contract/SPEC.md):
   protected groups occupy ranks, excluded groups do not.
 
 statuses:
-  selected   eligible for the requested action (nothing happens in a preview)
+  selected   eligible for the previewed action (nothing happens in a preview)
   retained   kept by the policy (newer than cutoff, within latest N)
   protected  kept by a safety rule (this session, running, recently active)
   excluded   unknown or unsafe metadata; never selected or ranked
+
+--action delete only names the previewed action: it shows what a saved plan
+would delete and changes nothing.
 
 permanent deletion (irreversible; Linux only):
   1. preview:  --older-than 30d --action delete --verbose
   2. save:     --older-than 30d --action delete --save-plan .local/plan.json
   3. review the printed preview and the plan file
   4. apply:    --apply-plan .local/plan.json   (from the same directory)
-  Applying re-checks everything and deletes nothing unless the sessions are
-  exactly as reviewed. A plan expires after 24 hours and works once. There
-  is no --apply: deletion always needs a reviewed saved plan.
+  The same steps work with --all in place of --older-than 30d. Applying
+  re-checks everything and deletes nothing unless the sessions are exactly
+  as reviewed. A plan expires after 24 hours and works once. There is no
+  --apply: deletion always needs a reviewed saved plan.
 
 examples:
   claude-session-cleanup --older-than 7d
   claude-session-cleanup --keep-latest 5
   claude-session-cleanup --older-than 30d --keep-latest 10 --verbose
   claude-session-cleanup --older-than 90d --project all --json
+  claude-session-cleanup --all                         (this project only)
+  claude-session-cleanup --all --project all --json    (every project)
 
-The JSON report follows contract/preview-v1.schema.json (schema_version 1).
+The JSON report follows contract/preview-v2.schema.json (schema_version 2,
+draft version 2 of the shared contract).
 exit status: 0 success, 1 safety stop or failed deletion, 2 usage error or
 unusable plan, 3 stale plan (nothing deleted), 4 plan locked by another run.
 """
 
-POLICY_FLAGS = ("older_than", "keep_latest", "action", "save_plan", "json", "include_titles")
+POLICY_FLAGS = ("select_all", "older_than", "keep_latest", "action", "save_plan", "json", "include_titles")
 
 
 def parse_duration(value: str) -> dt.timedelta:
@@ -82,6 +97,20 @@ def parse_duration(value: str) -> dt.timedelta:
     if result > MAX_DURATION:
         raise argparse.ArgumentTypeError("duration must not exceed 36500d")
     return result
+
+
+def parse_age(value: str) -> dt.timedelta:
+    """--older-than: a positive duration. Zero is refused, never read as "everything"."""
+    if ZERO_AGE_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"must be positive; {USE_ALL_HINT}")
+    return parse_duration(value)
+
+
+def keep_latest_count(value: str) -> int:
+    """--keep-latest: at least 1. Zero is refused, never read as "keep nothing"."""
+    if re.fullmatch(r"0+", value):
+        raise argparse.ArgumentTypeError(f"must be at least 1; {USE_ALL_HINT}")
+    return positive_int(value)
 
 
 def positive_int(value: str) -> int:
@@ -110,17 +139,21 @@ def argument_parser() -> argparse.ArgumentParser:
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    policy = parser.add_argument_group("retention policy (at least one selector is required)")
-    policy.add_argument("--older-than", type=parse_duration, metavar="DURATION",
+    policy = parser.add_argument_group("retention policy (choose --all, or --older-than and/or --keep-latest)")
+    policy.add_argument("--all", action="store_true", dest="select_all",
+                        help="select every eligible conversation in the chosen project scope; "
+                             "protections and exclusions still apply")
+    policy.add_argument("--older-than", type=parse_age, metavar="DURATION",
                         help="select groups whose last activity is older than DURATION (e.g. 48h, 30d)")
-    policy.add_argument("--keep-latest", type=positive_int, metavar="N",
+    policy.add_argument("--keep-latest", type=keep_latest_count, metavar="N",
                         help="retain the N most recently active root groups")
     policy.add_argument("--project", choices=("current", "all"), default="current",
-                        help="'current' (default): only the exact current directory; 'all': every project")
+                        help="scope: 'current' (default): only the exact current directory; 'all': every "
+                             "project. Not the same as --all, which selects within the scope")
     policy.add_argument("--min-idle", type=parse_duration, default=dt.timedelta(hours=1), metavar="DURATION",
                         help="protect groups with any activity within DURATION (default: 1h)")
     output = parser.add_argument_group("output")
-    output.add_argument("--json", action="store_true", help="print the shared JSON preview (schema_version 1) instead of text")
+    output.add_argument("--json", action="store_true", help="print the shared JSON preview (schema_version 2) instead of text")
     output.add_argument("--verbose", action="store_true", help="list retained, protected, and excluded groups with details")
     output.add_argument("--full-ids", action="store_true", help="show full session ids in text output")
     output.add_argument("--no-titles", action="store_true", help="hide session titles in text output")
@@ -128,8 +161,8 @@ def argument_parser() -> argparse.ArgumentParser:
                         help="include session titles in JSON output (omitted by default; titles may contain prompt text)")
     action = parser.add_argument_group("actions")
     action.add_argument("--action", choices=("delete", "archive", "quarantine"),
-                        help="'delete' marks selected groups for permanent deletion in the preview; "
-                             "archive and quarantine are not offered")
+                        help="the previewed action: 'delete' shows which selected groups a saved plan would "
+                             "permanently delete, and deletes nothing; archive and quarantine are not offered")
     action.add_argument("--save-plan", metavar="PATH",
                         help="with --action delete: save the reviewed deletion plan to a new file (mode 0600)")
     action.add_argument("--apply-plan", metavar="PATH",
@@ -170,8 +203,11 @@ def run(
         if given or args.project != "current" or args.min_idle != dt.timedelta(hours=1):
             parser.error("--apply-plan takes no policy or output options; the saved plan is the policy")
         return _apply(args, environment, cwd, stdout, stderr, liveness_options)
-    if args.older_than is None and args.keep_latest is None:
-        parser.error("at least one of --older-than or --keep-latest is required")
+    if args.select_all and (args.older_than is not None or args.keep_latest is not None):
+        parser.error("--all selects every eligible conversation and cannot be combined with "
+                     "--older-than or --keep-latest")
+    if not args.select_all and args.older_than is None and args.keep_latest is None:
+        parser.error("a selector is required: --all, --older-than DURATION, or --keep-latest N")
     if args.save_plan is not None and args.action != "delete":
         parser.error("--save-plan requires --action delete")
     try:
@@ -181,6 +217,7 @@ def run(
         policy = Policy(
             older_than=args.older_than,
             keep_latest=args.keep_latest,
+            select_all=args.select_all,
             project_mode=args.project,
             project_path=project_path,
             min_idle=args.min_idle,
@@ -274,11 +311,12 @@ def _apply(args, environment, cwd, stdout, stderr, liveness_options) -> int:
             document, config=config, cwd=project_path, now=now, machine=signals.pid_domain,
             platform=_platform(liveness_options),
         )
-        saved_policy = document["policy"]
+        saved_policy = deletion.plan_policy(document)
         policy = Policy(
             older_than=dt.timedelta(seconds=saved_policy["older_than_seconds"])
             if saved_policy["older_than_seconds"] else None,
             keep_latest=saved_policy["keep_latest"],
+            select_all=saved_policy["select_all"],
             project_mode=saved_policy["project_mode"],
             project_path=saved_policy["project_path"],
             min_idle=dt.timedelta(seconds=saved_policy["min_idle_seconds"]),

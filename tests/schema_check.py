@@ -2,7 +2,9 @@
 
 Supports: type (single or list), const, enum, required, properties,
 additionalProperties (bool or schema), items, minItems, minimum, pattern,
-and local ``$ref`` to ``#/$defs/...`` (sibling keywords are applied too).
+oneOf, anyOf, and local ``$ref`` to ``#/$defs/...`` (sibling keywords are
+applied too). ``const`` and ``enum`` compare JSON values, so ``true`` never
+equals ``1``.
 """
 
 from __future__ import annotations
@@ -26,6 +28,13 @@ def _is_type(value, name: str) -> bool:
     return isinstance(value, _TYPES[name])
 
 
+def _same(left, right) -> bool:
+    """JSON equality: booleans never equal numbers (in Python, True == 1)."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    return left == right
+
+
 def validate(value, schema: dict, root: dict | None = None, path: str = "$") -> list[str]:
     root = root or schema
     errors: list[str] = []
@@ -39,10 +48,16 @@ def validate(value, schema: dict, root: dict | None = None, path: str = "$") -> 
         names = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
         if not any(_is_type(value, name) for name in names):
             return errors + [f"{path}: expected {names}, got {type(value).__name__}"]
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _same(value, schema["const"]):
         errors.append(f"{path}: expected const {schema['const']!r}")
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_same(value, item) for item in schema["enum"]):
         errors.append(f"{path}: {value!r} not in enum")
+    if "oneOf" in schema:
+        matches = sum(1 for branch in schema["oneOf"] if not validate(value, branch, root, path))
+        if matches != 1:
+            errors.append(f"{path}: matches {matches} of the oneOf alternatives, not exactly one")
+    if "anyOf" in schema and all(validate(value, branch, root, path) for branch in schema["anyOf"]):
+        errors.append(f"{path}: matches none of the anyOf alternatives")
     if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
         errors.append(f"{path}: {value!r} does not match pattern")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and "minimum" in schema:

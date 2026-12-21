@@ -409,7 +409,7 @@ class AgensiRunTests(IsolatedTestCase):
         for args, message in ((("--older-than", "7d", "--action", "delete", "--apply"), "reviewed saved plan"),
                               (("--older-than", "7d", "--action", "archive"), "archive is not offered"),
                               (("--older-than", "7d", "--action", "quarantine"), "quarantine is not offered"),
-                              ((), "at least one of --older-than or --keep-latest")):
+                              ((), "a selector is required: --all, --older-than DURATION, or --keep-latest N")):
             with self.subTest(args=args):
                 code, _, err = self.run_script(*args)
                 self.assertEqual(2, code)

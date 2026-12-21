@@ -224,7 +224,7 @@ class ProtectionTests(IsolatedTestCase):
 
 class EngineValidationTests(IsolatedTestCase):
     def policy(self, **overrides):
-        values = dict(older_than=None, keep_latest=None, project_mode="current", project_path="/p",
+        values = dict(older_than=None, keep_latest=None, select_all=False, project_mode="current", project_path="/p",
                       min_idle=dt.timedelta(hours=1))
         values.update(overrides)
         return Policy(**values)

@@ -10,11 +10,14 @@ Retention is decided per *root group* (see discovery.py). In order:
    any member has unknown or unsafe metadata, its links do not form a single
    tree, or, in ``current`` scope, a member belongs to another project.
 3. **Ranking.** All other groups are ranked by last activity, newest first,
-   ties broken by group id. Each group counts once toward ``--keep-latest``.
-   Protected groups occupy ranks; excluded groups do not, so unknown data can
-   only cause more sessions to be kept.
+   ties broken by group id, whatever the selector. Each group counts once
+   toward ``--keep-latest``. Protected groups occupy ranks; excluded groups
+   do not, so unknown data can only cause more sessions to be kept.
 4. **Status.** ``protected`` if a safety rule applies, else ``retained`` if
-   the policy keeps it, else ``selected``.
+   the policy keeps it, else ``selected``. With ``--all`` (``select_all``)
+   no retention rule exists, so every group that is neither excluded nor
+   protected is selected (``all-eligible``); ``--all`` overrides nothing in
+   steps 1, 2, or the protections.
 
 A group's last activity is the newest evidence across all members and all
 their artifacts, so a recent subagent, continuation, tool result, or
@@ -37,6 +40,7 @@ STATUS_ORDER = {"selected": 0, "retained": 1, "protected": 2, "excluded": 3}
 REASON_ORDER = (
     "older-than",
     "outside-latest",
+    "all-eligible",
     "invoking-session",
     "pinned",
     "running",
@@ -56,7 +60,10 @@ REASON_ORDER = (
     "duplicate-session-id",
     "unsafe-storage",
 )
-PROTECTION_REASONS = frozenset(REASON_ORDER[2:10])
+PROTECTION_REASONS = frozenset((
+    "invoking-session", "pinned", "running", "possibly-running", "background-session",
+    "ephemeral", "unsafe-runtime-state", "recently-active",
+))
 
 # Unit issue codes (discovery) mapped to contract exclusion reasons.
 ISSUE_REASONS = {
@@ -80,6 +87,7 @@ def ordered_reasons(reasons: Iterable[str]) -> tuple[str, ...]:
 class Policy:
     older_than: dt.timedelta | None
     keep_latest: int | None
+    select_all: bool  # --all: every eligible group in scope; never with older_than or keep_latest
     project_mode: str  # "current" or "all"
     project_path: str  # canonical invoking directory
     min_idle: dt.timedelta
@@ -140,10 +148,17 @@ def build_plan(
     cutoff: dt.datetime | None = None,
 ) -> Plan:
     """Evaluate ``policy``. ``cutoff`` replaces ``now - older_than`` when a saved plan is re-checked."""
-    if policy.older_than is None and policy.keep_latest is None:
-        raise CleanupError("at least one of --older-than or --keep-latest is required")
+    if not isinstance(policy.select_all, bool):
+        raise CleanupError("the --all setting must be true or false")
+    if policy.select_all:
+        if policy.older_than is not None or policy.keep_latest is not None:
+            raise CleanupError("--all cannot be combined with --older-than or --keep-latest")
+    elif policy.older_than is None and policy.keep_latest is None:
+        raise CleanupError("a selector is required: --all, --older-than, or --keep-latest")
+    if policy.older_than is not None and policy.older_than <= dt.timedelta(0):
+        raise CleanupError("--older-than must be positive; use --all to select every eligible group")
     if policy.keep_latest is not None and policy.keep_latest < 1:
-        raise CleanupError("--keep-latest must be at least 1")
+        raise CleanupError("--keep-latest must be at least 1; use --all to select every eligible group")
     if policy.project_mode not in ("current", "all"):
         raise CleanupError("project scope must be 'current' or 'all'")
     if now.tzinfo is None:
@@ -190,6 +205,8 @@ def build_plan(
             decisions.append(GroupDecision(group, "retained", ordered_reasons(retained), rank))
         else:
             selected = []
+            if policy.select_all:
+                selected.append("all-eligible")
             if cutoff is not None:
                 selected.append("older-than")
             if policy.keep_latest is not None:

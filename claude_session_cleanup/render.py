@@ -10,6 +10,7 @@ from typing import Any
 REASON_LABELS = {
     "older-than": "older than cutoff",
     "outside-latest": "outside latest N",
+    "all-eligible": "all eligible (--all)",
     "invoking-session": "this session",
     "pinned": "pinned",
     "running": "running",
@@ -109,6 +110,25 @@ def _reason_summary(reasons: dict[str, int]) -> str:
     return " · ".join(f"{REASON_LABELS.get(key, key)}: {value}" for key, value in reasons.items())
 
 
+def _policy_lines(policy: dict[str, Any]) -> list[str]:
+    """The selector as text; ``policy`` is a preview's or a saved plan's (version 1 plans have no select_all)."""
+    idle = " · min idle " + format_duration(policy["min_idle_seconds"])
+    if policy.get("select_all"):
+        return ["all eligible root groups (--all)" + idle,
+                "protected and excluded groups are never selected"]
+    keep = policy["keep_latest"]
+    return ["older than " + format_duration(policy["older_than_seconds"]) + " · keep latest "
+            + (f"{keep} root groups" if keep is not None else "not set") + idle]
+
+
+def _action_line(action: str | None) -> str:
+    if action is None:
+        return "none requested (preview only)"
+    if action == "delete":
+        return "delete (previewed only: nothing is deleted until a reviewed saved plan is applied)"
+    return f"{action} (previewed only)"
+
+
 def _session_id(value: str, full_ids: bool) -> str:
     return value if full_ids else value[:8]
 
@@ -140,17 +160,13 @@ def render_text(
 
     scope_info = report["scope"]
     scope = f"current — {_path(scope_info['path'])}" if scope_info["mode"] == "current" else "all projects"
-    keep = policy["keep_latest"]
+    first, *more = _policy_lines(policy)
     lines += [
         f"Config:   {_path(claude['config_dir'])} ({claude['config_dir_source']})",
         f"Project:  {scope}",
-        "Policy:   older than "
-        + format_duration(policy["older_than_seconds"])
-        + " · keep latest "
-        + (f"{keep} root groups" if keep is not None else "not set")
-        + " · min idle "
-        + format_duration(policy["min_idle_seconds"])
-        + (f" · action {action}" if action else ""),
+        f"Policy:   {first}",
+        *(f"          {line}" for line in more),
+        f"Action:   {_action_line(action)}",
         f"Clock:    {local(now).strftime('%Y-%m-%d %H:%M %Z').strip()}",
         "",
     ]
@@ -282,12 +298,15 @@ def render_apply(
     """Summary of an applied (or stopped) deletion plan."""
     policy = document["policy"]
     scope = f"current — {_path(policy['project_path'])}" if policy["project_mode"] == "current" else "all projects"
+    first, *more = _policy_lines(policy)
     done = set(deleted)
     lines = [
         "Claude Code session deletion (permanent)",
         "",
         f"Plan:     {document['plan_id'][:8]} saved {document['created_at'][:19].replace('T', ' ')} UTC",
         f"Project:  {scope}",
+        f"Policy:   {first}",
+        *(f"          {line}" for line in more),
         "",
     ]
     for group in document["groups"]:

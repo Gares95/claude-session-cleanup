@@ -7,4 +7,4 @@ __version__ = "1.1.0"
 TESTED_CLAUDE_CODE_VERSIONS = ("2.1.310", "2.1.314", "2.1.316")
 
 SCHEMA_NAME = "session-cleanup/preview"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # draft contract version 2 (contract/SPEC.md); version 1 is contract/SPEC-v1.md

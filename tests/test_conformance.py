@@ -54,6 +54,7 @@ def evaluate(case: dict) -> dict:
     policy = Policy(
         older_than=dt.timedelta(hours=hours) if hours is not None else None,
         keep_latest=case["policy"]["keep_latest"],
+        select_all=case["policy"]["select_all"] if case["version"] == 2 else False,  # version-1 cases predate --all
         project_mode=case["scope"]["mode"],
         project_path=case["scope"]["path"] or "/",
         min_idle=dt.timedelta(seconds=1),  # Claude-only guard, not modelled by the fixtures
@@ -66,7 +67,8 @@ def evaluate(case: dict) -> dict:
 class ConformanceTests(IsolatedTestCase):
     def test_fixture_set_is_present(self) -> None:
         self.assertGreaterEqual(len(CASES), 15)
-        for name in ("SPEC.md", "preview-v1.schema.json", "compatibility-matrix.md", "codex-handoff.md"):
+        for name in ("SPEC.md", "SPEC-v1.md", "preview-v1.schema.json", "preview-v2.schema.json",
+                     "compatibility-matrix.md", "codex-handoff.md"):
             self.assertTrue(os.path.isfile(os.path.join(CONTRACT, name)), name)
 
     def test_skip_capabilities_are_the_reported_ones(self) -> None:
@@ -81,7 +83,8 @@ class ConformanceTests(IsolatedTestCase):
             with open(path, encoding="utf-8") as handle:
                 case = json.load(handle)
             with self.subTest(case=case["id"]):
-                self.assertEqual(("session-cleanup/conformance-case", 1), (case["format"], case["version"]))
+                self.assertEqual("session-cleanup/conformance-case", case["format"])
+                self.assertIn(case["version"], (1, 2))
                 unknown = [cap for cap in case["requires"] if cap not in BACKEND_CAPABILITIES]
                 self.assertEqual([], unknown, "fixture requires a capability the contract does not define")
                 missing = [cap for cap in case["requires"] if not BACKEND_CAPABILITIES[cap]]
@@ -95,6 +98,7 @@ class ConformanceTests(IsolatedTestCase):
                     self.assertEqual(item["status"], status, group_id)
                     self.assertEqual(item["rank"], rank, group_id)
                     self.assertTrue(set(item["reasons_include"]) <= set(reasons), (group_id, reasons))
+                    self.assertFalse(set(item.get("reasons_exclude", ())) & set(reasons), (group_id, reasons))
 
 
 class ContractConsistencyTests(IsolatedTestCase):

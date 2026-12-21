@@ -1,4 +1,4 @@
-"""Build the shared preview document (contract/SPEC.md section 4, schema v1).
+"""Build the shared preview document (contract/SPEC.md section 4, schema v2).
 
 The terminal renderer consumes this same structure, so the human and JSON
 outputs cannot disagree. Core fields follow the cross-agent contract;
@@ -256,6 +256,7 @@ def build_report(
             "path": policy.project_path if policy.project_mode == "current" else None,
         },
         "policy": {
+            "select_all": policy.select_all,
             "older_than_seconds": int(policy.older_than.total_seconds()) if policy.older_than else None,
             "cutoff": iso(plan.cutoff),
             "keep_latest": policy.keep_latest,

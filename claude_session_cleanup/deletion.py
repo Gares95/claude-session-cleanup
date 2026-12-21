@@ -51,7 +51,14 @@ except ImportError:  # pragma: no cover - not Linux
     fcntl = None  # type: ignore[assignment]
 
 PLAN_FORMAT = "claude-session-cleanup-plan"
-PLAN_VERSION = 1
+# Version 2 records the selection mode (``select_all``, for --all). Version 1
+# plans predate --all and are still read, as ``select_all: false``. Builds
+# that only know version 1 refuse version 2 plans as an unsupported version.
+PLAN_VERSION = 2
+_V1_POLICY_FIELDS = frozenset(
+    {"older_than_seconds", "cutoff", "keep_latest", "project_mode", "project_path", "min_idle_seconds"}
+)
+PLAN_POLICY_FIELDS = {1: _V1_POLICY_FIELDS, 2: _V1_POLICY_FIELDS | {"select_all"}}
 PLAN_MAX_AGE = dt.timedelta(hours=24)
 PLAN_MAX_BYTES = 64 << 20
 
@@ -286,6 +293,7 @@ def build_plan_document(
         "machine": machine,
         "config_dir": _config_identity(config),
         "policy": {
+            "select_all": policy.select_all,
             "older_than_seconds": int(policy.older_than.total_seconds()) if policy.older_than else None,
             "cutoff": iso(plan.cutoff) if plan.cutoff is not None else None,
             "keep_latest": policy.keep_latest,
@@ -390,7 +398,8 @@ def validate_document(document: object) -> dict[str, Any]:
     _require(isinstance(document, dict), "the plan is not a JSON object")
     assert isinstance(document, dict)
     _require(document.get("format") == PLAN_FORMAT, "not a claude-session-cleanup plan")
-    _require(document.get("version") == PLAN_VERSION, "unsupported plan version")
+    version = document.get("version")
+    _require(_is_int(version) and version in PLAN_POLICY_FIELDS, "unsupported plan version")
     _require(document.get("action") == "delete", "the plan's action is not delete")
     _require(isinstance(document.get("digest"), str) and document["digest"] == _digest(document),
              "the plan was edited after it was saved (digest mismatch)")
@@ -398,6 +407,9 @@ def validate_document(document: object) -> dict[str, Any]:
     policy = document.get("policy")
     _require(isinstance(policy, dict), "plan policy is malformed")
     assert isinstance(policy, dict)
+    _require(set(policy) == PLAN_POLICY_FIELDS[version], "plan policy has unexpected or missing fields")
+    select_all = policy.get("select_all", False)
+    _require(isinstance(select_all, bool), "plan --all setting is malformed")
     _require(policy.get("project_mode") in ("current", "all"), "plan scope is malformed")
     _require(isinstance(policy.get("project_path"), str) and os.path.isabs(policy["project_path"]),
              "plan project path is malformed")
@@ -405,7 +417,10 @@ def validate_document(document: object) -> dict[str, Any]:
     keep = policy.get("keep_latest")
     _require(older is None or (_is_int(older) and older > 0), "plan age policy is malformed")
     _require(keep is None or (_is_int(keep) and keep > 0), "plan keep-latest policy is malformed")
-    _require(older is not None or keep is not None, "plan has no selector")
+    if select_all:
+        _require(older is None and keep is None, "plan combines --all with --older-than or --keep-latest")
+    else:
+        _require(older is not None or keep is not None, "plan has no selector")
     _require((older is None) == (policy.get("cutoff") is None), "plan cutoff does not match its age policy")
     _require(_is_int(policy.get("min_idle_seconds")) and policy["min_idle_seconds"] > 0, "plan minimum idle is malformed")
     config = document.get("config_dir")
@@ -428,6 +443,11 @@ def validate_document(document: object) -> dict[str, Any]:
     state = document.get("state")
     _require(isinstance(state, dict) and isinstance(state.get("status"), str), "plan state is malformed")
     return document
+
+
+def plan_policy(document: Mapping[str, Any]) -> dict[str, Any]:
+    """A validated plan's policy with its selection mode explicit (version 1 plans never use --all)."""
+    return {"select_all": False, **document["policy"]}
 
 
 def read_plan(path: str) -> tuple[dict[str, Any], int]:
