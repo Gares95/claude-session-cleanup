@@ -222,6 +222,137 @@ class ProtectionTests(IsolatedTestCase):
         self.assertEqual(["background-session"], reasons(report, resumed))
 
 
+AGE_AND_LATEST_REASONS = {"older-than", "outside-latest", "within-latest", "newer-than-cutoff"}
+
+
+def ranks(report):
+    return {g["group_id"]: g["rank"] for g in report["groups"]}
+
+
+class SelectAllTests(IsolatedTestCase):
+    """--all selects every eligible group in scope and overrides no scope, exclusion, or protection rule."""
+
+    def test_selects_every_safe_group_in_the_current_project(self) -> None:
+        f = self.factory
+        recent = f.session(age=2 * dt.timedelta(hours=1))  # older than the 1h minimum idle
+        middle = f.session(age=10 * DAY)
+        oldest = f.session(age=400 * DAY, subagents=(("a", 400 * DAY),))
+        f.session(f.project("other"), age=40 * DAY)
+        report = self.run_json("--all")
+        self.assertEqual([recent, middle, oldest], ids(report, "selected"))
+        self.assertEqual([recent, middle, oldest], [g["group_id"] for g in report["groups"]], "other project unseen")
+        for group_id in (recent, middle, oldest):
+            self.assertEqual(["all-eligible"], reasons(report, group_id))
+        self.assertEqual({recent: 1, middle: 2, oldest: 3}, ranks(report))
+        self.assertEqual(0, report["totals"]["groups"]["retained"])
+        self.assertEqual({"selected": {"all-eligible": 3}, "retained": {}, "protected": {}, "excluded": {}},
+                         report["totals"]["reasons"])
+        self.assertEqual({"mode": "current", "path": self.factory.default_project}, report["scope"])
+        policy = report["policy"]
+        self.assertEqual((True, None, None, None), (policy["select_all"], policy["older_than_seconds"],
+                                                    policy["cutoff"], policy["keep_latest"]))
+
+    def test_all_project_scope_spans_projects_only_when_requested(self) -> None:
+        f = self.factory
+        here = f.session(age=5 * DAY)
+        there = f.session(f.project("other"), age=6 * DAY)
+        nested = f.session(f.project("repo", "packages", "app"), age=7 * DAY)
+        report = self.run_json("--all", "--project", "all")
+        self.assertEqual([here, there, nested], ids(report, "selected"))
+        self.assertEqual({"mode": "all", "path": None}, report["scope"])
+        self.assertEqual([here], [g["group_id"] for g in self.run_json("--all")["groups"]])
+        self.assertEqual([here], [g["group_id"] for g in self.run_json("--all", "--project", "current")["groups"]])
+
+    def test_current_scope_stays_exact(self) -> None:
+        here = self.factory.default_project
+        mine = self.factory.session(here, age=40 * DAY)
+        for path in (os.path.dirname(here), self.factory.project("repo", "sub"), self.factory.project("repo-feature")):
+            self.factory.session(path, age=40 * DAY)
+        self.factory.session(self.factory.project("old-location"), age=40 * DAY)
+        report = self.run_json("--all")
+        self.assertEqual([mine], [g["group_id"] for g in report["groups"]])
+
+    def test_linked_group_in_another_project_stays_excluded_in_current_scope(self) -> None:
+        other = self.factory.project("other")
+        continuation = self.factory.session(other, session_id=session_uuid(2), age=40 * DAY)
+        root = self.factory.session(session_id=session_uuid(1), age=40 * DAY, continued_in=(continuation,))
+        safe = self.factory.session(session_id=session_uuid(3), age=50 * DAY)
+        report = self.run_json("--all")
+        self.assertEqual([root], ids(report, "excluded"))
+        self.assertEqual(["related-outside-scope"], reasons(report, root))
+        self.assertEqual({root: None, safe: 1}, ranks(report))
+        # Across all projects the boundary no longer applies, exactly as with the other selectors.
+        report = self.run_json("--all", "--project", "all")
+        self.assertEqual({root, safe}, set(ids(report, "selected")))
+
+    def test_excluded_groups_stay_excluded_and_unranked(self) -> None:
+        f = self.factory
+        malformed = f.session(raw=b"not json\n", age=DAY)  # newest: must not take rank 1
+        empty = f.session(raw=b"", age=2 * DAY)
+        unknown = f.session(prompt=None, age=3 * DAY)
+        unverified = f.session(cwd=f.project("elsewhere"), age=4 * DAY)
+        shared = f.session(session_id=session_uuid(103), age=40 * DAY)
+        ambiguous = f.session(session_id=session_uuid(101), age=40 * DAY, continued_in=(shared,))
+        f.session(session_id=session_uuid(102), age=40 * DAY, continued_in=(shared,))
+        safe = f.session(age=5 * DAY)
+        report = self.run_json("--all")
+        self.assertEqual([safe], ids(report, "selected"))
+        self.assertEqual({malformed, empty, unknown, unverified, ambiguous}, set(ids(report, "excluded")))
+        self.assertEqual(1, ranks(report)[safe])
+        for group in report["groups"]:
+            if group["status"] == "excluded":
+                self.assertIsNone(group["rank"])
+                self.assertNotIn("all-eligible", group["reasons"])
+                self.assertIsNone(group["proposed_action"])
+        self.assertIn("ancestry-ambiguous", reasons(report, ambiguous))
+        self.assertIn("project-identity-unverified", reasons(report, unverified))
+
+    def test_storage_name_collision_stays_excluded(self) -> None:
+        dashed, nested = self.factory.project("a-b"), self.factory.project("a", "b")
+        theirs = self.factory.session(nested, age=40 * DAY)
+        mine = self.factory.session(dashed, age=40 * DAY)
+        report = self.run_json("--all", cwd=dashed)
+        self.assertEqual([mine], ids(report, "selected"))
+        self.assertEqual(["project-path-collision"], reasons(report, theirs))
+
+    def test_protected_groups_are_never_selected(self) -> None:
+        f = self.factory
+        invoking = f.session(age=40 * DAY)
+        active = f.session(age=dt.timedelta(minutes=20))
+        background = f.session(age=45 * DAY)
+        f.job("abcdef02", background)
+        recent_subagent = f.session(age=60 * DAY, subagents=(("s", dt.timedelta(minutes=5)),))
+        safe = f.session(age=30 * DAY)
+        report = self.run_json("--all", "--action", "delete", env={"CLAUDE_CODE_SESSION_ID": invoking})
+        self.assertEqual([safe], ids(report, "selected"))
+        expected = {invoking: ["invoking-session"], active: ["recently-active"],
+                    background: ["background-session"], recent_subagent: ["recently-active"]}
+        self.assertEqual(set(expected), set(ids(report, "protected")))
+        for group_id, protection in expected.items():
+            self.assertEqual(protection, reasons(report, group_id), "no retention reason under --all")
+        # Protected groups keep their ranks: by last activity, the two recently active groups
+        # come first, then the selected group (30 days), then the 40- and 45-day protected groups.
+        self.assertEqual({recent_subagent: 1, active: 2, safe: 3, invoking: 4, background: 5}, ranks(report))
+        for group in report["groups"]:
+            self.assertEqual("delete" if group["status"] == "selected" else None, group["proposed_action"])
+        report = self.run_json("--all", "--min-idle", "31d", env={"CLAUDE_CODE_SESSION_ID": invoking})
+        self.assertEqual([], ids(report, "selected"), "a longer minimum idle protects more, even with --all")
+        self.assertEqual(["recently-active"], reasons(report, safe))
+
+    def test_no_age_or_latest_reasons_and_nothing_retained(self) -> None:
+        f = self.factory
+        for age in (DAY, 3 * DAY, 90 * DAY):
+            f.session(age=age)
+        f.session(age=dt.timedelta(minutes=5))
+        f.session(raw=b"", age=DAY)
+        f.session(f.project("other"), age=2 * DAY)
+        report = self.run_json("--all", "--project", "all")
+        emitted = {reason for group in report["groups"] for reason in group["reasons"]}
+        self.assertFalse(emitted & AGE_AND_LATEST_REASONS, emitted)
+        self.assertEqual([], ids(report, "retained"))
+        self.assertEqual({"selected", "protected", "excluded"}, {g["status"] for g in report["groups"]})
+
+
 class EngineValidationTests(IsolatedTestCase):
     def policy(self, **overrides):
         values = dict(older_than=None, keep_latest=None, select_all=False, project_mode="current", project_path="/p",
@@ -242,6 +373,29 @@ class EngineValidationTests(IsolatedTestCase):
             build_plan([], self.policy(keep_latest=1, project_mode="parent"), now=NOW)
         with self.assertRaises(CleanupError):
             build_plan([], self.policy(keep_latest=1), now=NOW.replace(tzinfo=None))
+
+    def test_select_all_is_an_explicit_exclusive_mode(self) -> None:
+        for name, overrides in (
+            ("--all with an age", dict(select_all=True, older_than=7 * DAY)),
+            ("--all with latest N", dict(select_all=True, keep_latest=3)),
+            ("--all with both", dict(select_all=True, older_than=DAY, keep_latest=1)),
+            ("not a boolean", dict(select_all=1)),
+            ("a string", dict(select_all="yes")),
+            ("zero age", dict(older_than=dt.timedelta(0))),
+            ("negative age", dict(older_than=-DAY)),
+            ("no selector", dict(select_all=False)),
+        ):
+            with self.subTest(case=name), self.assertRaises(CleanupError):
+                build_plan([], self.policy(**overrides), now=NOW)
+        with self.assertRaises(CleanupError):  # a fixed cutoff needs an age policy
+            build_plan([], self.policy(select_all=True), now=NOW, cutoff=NOW)
+        plan = build_plan([], self.policy(select_all=True), now=NOW)
+        self.assertEqual(((), None, True), (plan.decisions, plan.cutoff, plan.policy.select_all))
+
+    def test_policy_requires_the_selection_mode_explicitly(self) -> None:
+        with self.assertRaises(TypeError):
+            Policy(older_than=None, keep_latest=1, project_mode="current", project_path="/p",
+                   min_idle=dt.timedelta(hours=1))
 
 
 class SharedDataPolicyTests(IsolatedTestCase):

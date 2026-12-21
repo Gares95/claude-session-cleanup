@@ -220,7 +220,8 @@ class _PackagedCli:
 # The deletion suites again, through the packaged script. Tests that patch
 # the canonical deletion module are covered by tools/test_agensi_bundle.py.
 _PATCHES_CANONICAL = ("test_locked_plan_is_refused", "test_swap_after_preflight_stops_before_touching_the_swapped_file",
-                      "test_plan_from_another_context_is_refused")
+                      "test_plan_from_another_context_is_refused",
+                      "test_builds_that_only_know_version_1_refuse_version_2_plans")
 
 
 def _packaged(base):
@@ -236,6 +237,10 @@ PackagedStalePlanTests = _packaged(test_deletion.StalePlanTests)
 PackagedUnsafeDataTests = _packaged(test_deletion.UnsafeDataTests)
 PackagedProcessScanTests = _packaged(test_deletion.ProcessScanTests)
 PackagedPolicyMatrixTests = _packaged(test_deletion.PolicyMatrixTests)
+PackagedPlanFormatTests = _packaged(test_deletion.PlanFormatTests)
+PackagedSelectAllApplyTests = _packaged(test_deletion.SelectAllApplyTests)
+PackagedSelectAllStalePlanTests = _packaged(test_deletion.SelectAllStalePlanTests)
+PackagedSelectAllProtectionTests = _packaged(test_deletion.SelectAllProtectionTests)
 
 
 class CanonicalConformanceTests(test_deletion.DeletionCase):
@@ -285,6 +290,9 @@ class CanonicalConformanceTests(test_deletion.DeletionCase):
         ("--keep-latest", "1", "--project", "all", "--action", "delete"),
         ("--older-than", "7d", "--action", "delete", "--verbose"),
         ("--older-than", "7d", "--verbose", "--full-ids"),
+        ("--all",),
+        ("--all", "--project", "all", "--action", "delete"),
+        ("--all", "--action", "delete", "--verbose", "--full-ids"),
     )
 
     def test_previews_agree_on_every_platform(self) -> None:
@@ -318,17 +326,20 @@ class CanonicalConformanceTests(test_deletion.DeletionCase):
 
     def test_saved_plans_agree(self) -> None:
         self.populate()
-        plans = []
-        for implementation in (cli, _state["script"]):
-            with mock.patch.object(support, "cli", implementation):
-                plans.append(self.save("--older-than", "7d"))
-        first, second = (self.load(path) for path in plans)
-        for document in (first, second):
-            self.assertEqual(test_deletion.deletion._digest(document), document.pop("digest"))
-        # Only the random plan id differs (and therefore the digest).
-        self.assertNotEqual(first.pop("plan_id"), second.pop("plan_id"))
-        self.assertEqual(first, second)
-        self.assertTrue(first["groups"])
+        for policy in (("--older-than", "7d"), ("--all",), ("--all", "--project", "all")):
+            with self.subTest(policy=policy):
+                plans = []
+                for implementation in (cli, _state["script"]):
+                    with mock.patch.object(support, "cli", implementation):
+                        plans.append(self.save(*policy))
+                first, second = (self.load(path) for path in plans)
+                for document in (first, second):
+                    self.assertEqual(test_deletion.deletion._digest(document), document.pop("digest"))
+                # Only the random plan id differs (and therefore the digest).
+                self.assertNotEqual(first.pop("plan_id"), second.pop("plan_id"))
+                self.assertEqual(first, second)
+                self.assertTrue(first["groups"])
+                self.assertEqual(("--all" in policy, 2), (first["policy"]["select_all"], first["version"]))
 
     def test_rejected_requests_agree(self) -> None:
         self.populate()
@@ -336,7 +347,13 @@ class CanonicalConformanceTests(test_deletion.DeletionCase):
                      ("--older-than", "7d", "--action", "archive"),
                      ("--older-than", "7d", "--action", "quarantine"),
                      ("--json",),
-                     ("--older-than", "7d", "--save-plan", "x.json")):
+                     ("--older-than", "7d", "--save-plan", "x.json"),
+                     ("--all", "--older-than", "7d"),
+                     ("--all", "--keep-latest", "2"),
+                     ("--older-than", "0d"),
+                     ("--keep-latest", "0"),
+                     ("--project", "all"),
+                     ("--apply-plan", "x.json", "--all")):
             with self.subTest(args=args):
                 for implementation in (cli, _state["script"]):
                     with mock.patch.object(support, "cli", implementation), \
@@ -382,8 +399,9 @@ class AgensiRunTests(IsolatedTestCase):
         self.assertEqual((0, f"claude-session-cleanup {__version__}\n"), (code, out))
         code, out, _ = self.run_script("--help", now=False)
         self.assertEqual(0, code)
-        for flag in ("--older-than", "--keep-latest", "--project", "--save-plan", "--apply-plan"):
+        for flag in ("--all", "--older-than", "--keep-latest", "--project", "--save-plan", "--apply-plan"):
             self.assertIn(flag, out)
+        self.assertIn("protections and exclusions still apply", " ".join(out.split()))
 
     def test_previews_match_the_canonical_script_and_write_nothing(self) -> None:
         f = self.factory
@@ -394,7 +412,9 @@ class AgensiRunTests(IsolatedTestCase):
         before = snapshot_tree(self.tmp)
         for args in (("--older-than", "7d"), ("--keep-latest", "2"), ("--older-than", "7d", "--keep-latest", "3"),
                      ("--older-than", "1d", "--project", "all", "--json"),
-                     ("--older-than", "7d", "--action", "delete", "--verbose")):
+                     ("--older-than", "7d", "--action", "delete", "--verbose"),
+                     ("--all",), ("--all", "--project", "all", "--json"),
+                     ("--all", "--project", "current", "--action", "delete", "--verbose")):
             with self.subTest(args=args):
                 packaged = self.run_script(*args)
                 canonical = self.run_script(*args, script=CANONICAL_SCRIPT)
@@ -409,7 +429,10 @@ class AgensiRunTests(IsolatedTestCase):
         for args, message in ((("--older-than", "7d", "--action", "delete", "--apply"), "reviewed saved plan"),
                               (("--older-than", "7d", "--action", "archive"), "archive is not offered"),
                               (("--older-than", "7d", "--action", "quarantine"), "quarantine is not offered"),
-                              ((), "a selector is required: --all, --older-than DURATION, or --keep-latest N")):
+                              ((), "a selector is required: --all, --older-than DURATION, or --keep-latest N"),
+                              (("--all", "--older-than", "7d"), "cannot be combined with --older-than"),
+                              (("--older-than", "0d"), "use --all instead"),
+                              (("--keep-latest", "0"), "use --all instead")):
             with self.subTest(args=args):
                 code, _, err = self.run_script(*args)
                 self.assertEqual(2, code)
@@ -482,6 +505,31 @@ class AgensiRunTests(IsolatedTestCase):
         self.assertEqual(3, code, err)
         self.assertIn("Nothing was deleted", err)
         self.assertEqual(before, snapshot_tree(f.config))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.path.isdir("/proc/self"), "Linux only")
+    def test_linux_all_eligible_save_review_apply(self) -> None:
+        f = self.factory
+        first = f.session(age=40 * DAY, subagents=(("a", 40 * DAY),))
+        second = f.session(age=2 * DAY)
+        malformed = f.session(age=50 * DAY, raw=b"not json\n")
+        other = f.session(f.project("other"), age=90 * DAY)
+        code, out, err = self.run_script("--all", "--project", "current", "--action", "delete", "--verbose")
+        self.assertEqual(0, code, out + err)
+        self.assertIn("Action:   delete (previewed only", out)
+        plan = os.path.join(self.plans, "delete-all-eligible-plan.json")
+        code, out, err = self.run_script("--all", "--project", "current", "--action", "delete", "--save-plan", plan)
+        self.assertEqual(0, code, out + err)
+        with open(plan, encoding="utf-8") as handle:
+            document = json.load(handle)
+        self.assertEqual((2, True), (document["version"], document["policy"]["select_all"]))
+        self.assertEqual({first, second}, {g["group_id"] for g in document["groups"]})
+        code, out, err = self.run_script("--apply-plan", plan)
+        self.assertEqual(0, code, out + err)
+        for sid in (first, second):
+            self.assertFalse(os.path.lexists(f.transcript_path(sid)))
+        self.assertTrue(os.path.exists(f.transcript_path(malformed)))
+        self.assertTrue(os.path.exists(f.transcript_path(other, f.project("other"))))
+        self.assertEqual(2, self.run_script("--apply-plan", plan)[0])
 
     @requires_symlinks
     @unittest.skipUnless(sys.platform.startswith("linux") and os.path.isdir("/proc/self"), "Linux only")

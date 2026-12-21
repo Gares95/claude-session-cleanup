@@ -84,6 +84,34 @@ class DeletionCase(IsolatedTestCase):
     def apply(self, path: str, *extra, **kwargs):
         return self.cli("--apply-plan", path, *extra, **kwargs)
 
+    def apply_counting(self, path: str, *extra, **kwargs):
+        """Apply a plan, recording every unlink and rmdir call: ((code, out, err), calls)."""
+        calls: list[str] = []
+        real_unlink, real_rmdir = os.unlink, os.rmdir
+
+        def unlink(name, *args, **options):
+            calls.append(f"unlink {name}")
+            return real_unlink(name, *args, **options)
+
+        def rmdir(name, *args, **options):
+            calls.append(f"rmdir {name}")
+            return real_rmdir(name, *args, **options)
+
+        with mock.patch.object(os, "unlink", unlink), mock.patch.object(os, "rmdir", rmdir):
+            result = self.apply(path, *extra, **kwargs)
+        return result, calls
+
+    def assert_refused(self, path: str, code: int, message: str = "", extra: tuple = (), **kwargs) -> None:
+        """The plan is refused before execution: the exit code, no deletion call, nothing changed."""
+        before = self.everything()
+        (actual, out, err), calls = self.apply_counting(path, *extra, **kwargs)
+        self.assertEqual(code, actual, out + err)
+        self.assertIn("Nothing was deleted", err)
+        if message:
+            self.assertIn(message, err)
+        self.assertEqual([], calls, "a refusal before execution makes no deletion call")
+        self.assertEqual(before, self.everything())
+
     def load(self, path: str) -> dict:
         with open(path, encoding="utf-8") as handle:
             return json.load(handle)
@@ -133,6 +161,24 @@ class DeletionCase(IsolatedTestCase):
             set_age(directory, age)
         return sid
 
+    def populate_shared_state(self) -> dict:
+        """Claude Code state that is never a deletion target, plus Codex-like state."""
+        f = self.factory
+        storage = f.storage_dir()
+        paths = {
+            "memory": self.write(os.path.join(storage, "memory", "MEMORY.md"), "notes"),
+            "history": self.write(os.path.join(f.config, "history.jsonl"), "{}\n"),
+            "settings": f.user_settings({"cleanupPeriodDays": 3650}),
+            "claude_json": self.write(os.path.join(self.home, ".claude.json"), "{}"),
+            "paste": self.write(os.path.join(f.config, "paste-cache", "a.txt"), "p"),
+            "codex_rollout": self.write(os.path.join(
+                self.codex, "sessions", "2026", "09", "01",
+                f"rollout-2026-09-01T00-00-00-{session_uuid(0xC0DE)}.jsonl"), '{"type":"session_meta"}\n'),
+            "codex_config": self.write(os.path.join(self.codex, "config.toml"), "model = 'x'\n"),
+            "project_file": self.write(os.path.join(f.default_project, "README.md"), "project"),
+        }
+        return paths
+
 
 class PreviewTests(DeletionCase):
     def test_delete_preview_is_read_only_and_reports_the_capability(self) -> None:
@@ -173,6 +219,23 @@ class PreviewTests(DeletionCase):
                 before = self.everything()
                 path = self.save("--older-than", "7d", expect=1)
                 self.assertFalse(os.path.exists(path))
+                self.assertEqual(before, self.everything())
+
+
+    def test_other_platforms_refuse_all_plans_too(self) -> None:
+        self.factory.session(age=40 * DAY)
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                self.platform = platform
+                report = self.preview("--all", "--action", "delete")
+                self.assertFalse(report["capabilities"]["actions"]["delete"]["supported"])
+                self.assertEqual("all-eligible", report["groups"][0]["reasons"][0])
+                before = self.everything()
+                code, out, err = self.cli("--all", "--action", "delete", "--save-plan",
+                                          os.path.join(self.plans, f"{platform}.json"))
+                self.assertEqual(1, code)
+                self.assertIn("Safety stop: deletion is not supported here", err)
+                self.assertEqual([], os.listdir(self.plans))
                 self.assertEqual(before, self.everything())
 
 
@@ -220,24 +283,6 @@ class SavedPlanTests(DeletionCase):
 
 @requires_posix_deletion
 class ApplyTests(DeletionCase):
-    def populate_shared_state(self) -> dict:
-        """Claude Code state that is never a deletion target, plus Codex-like state."""
-        f = self.factory
-        storage = f.storage_dir()
-        paths = {
-            "memory": self.write(os.path.join(storage, "memory", "MEMORY.md"), "notes"),
-            "history": self.write(os.path.join(f.config, "history.jsonl"), "{}\n"),
-            "settings": f.user_settings({"cleanupPeriodDays": 3650}),
-            "claude_json": self.write(os.path.join(self.home, ".claude.json"), "{}"),
-            "paste": self.write(os.path.join(f.config, "paste-cache", "a.txt"), "p"),
-            "codex_rollout": self.write(os.path.join(
-                self.codex, "sessions", "2026", "09", "01",
-                f"rollout-2026-09-01T00-00-00-{session_uuid(0xC0DE)}.jsonl"), '{"type":"session_meta"}\n'),
-            "codex_config": self.write(os.path.join(self.codex, "config.toml"), "model = 'x'\n"),
-            "project_file": self.write(os.path.join(f.default_project, "README.md"), "project"),
-        }
-        return paths
-
     def test_reviewed_plan_deletes_exactly_the_selected_groups(self) -> None:
         f = self.factory
         shared = self.populate_shared_state()
@@ -724,6 +769,312 @@ class ProcessScanTests(DeletionCase):
 
 
 @requires_posix_deletion
+class PlanFormatTests(DeletionCase):
+    """Saved-plan format 2 records the selection mode; version-1 plans stay readable with every check."""
+
+    def downgrade(self, path: str, *, keep_select_all: bool = False) -> None:
+        """Rewrite a saved plan in the version-1 format (as 1.1.0 wrote it), with a valid digest."""
+        document = self.load(path)
+        document["version"] = 1
+        if not keep_select_all:
+            del document["policy"]["select_all"]
+        self.rewrite(path, document)
+
+    def test_plans_record_the_selection_mode(self) -> None:
+        self.factory.session(age=40 * DAY)
+        self.factory.session(age=30 * DAY)
+        for args, expected in (
+            (("--older-than", "7d"), {"select_all": False, "older_than_seconds": 604800, "keep_latest": None}),
+            (("--keep-latest", "1"), {"select_all": False, "older_than_seconds": None, "keep_latest": 1}),
+            (("--all",), {"select_all": True, "older_than_seconds": None, "cutoff": None, "keep_latest": None,
+                          "project_mode": "current"}),
+            (("--all", "--project", "all"), {"select_all": True, "cutoff": None, "project_mode": "all"}),
+        ):
+            with self.subTest(args=args):
+                document = self.load(self.save(*args))
+                self.assertEqual(("claude-session-cleanup-plan", 2), (document["format"], document["version"]))
+                self.assertEqual("select_all", next(iter(document["policy"])))
+                self.assertEqual(deletion.PLAN_POLICY_FIELDS[2], set(document["policy"]))
+                self.assertEqual(expected, {key: document["policy"][key] for key in expected})
+                self.assertEqual(deletion._digest(document), document["digest"])
+                validated = deletion.validate_document(document)
+                self.assertIs(expected["select_all"], deletion.plan_policy(validated)["select_all"])
+
+    def test_version_1_plan_is_still_applied_with_every_check(self) -> None:
+        f = self.factory
+        old = f.session(age=40 * DAY, subagents=(("a", 40 * DAY),))
+        keep = f.session(age=2 * DAY)
+        path = self.save("--older-than", "7d")
+        self.downgrade(path)
+        document = self.load(path)
+        self.assertEqual((1, False), (document["version"], "select_all" in document["policy"]))
+        self.assertIs(False, deletion.plan_policy(deletion.validate_document(document))["select_all"])
+        code, out, err = self.apply(path)
+        self.assertEqual(0, code, out + err)
+        self.assertIn("Policy:   older than 7 days · keep latest not set · min idle 1 hour", out)
+        self.assertFalse(os.path.lexists(f.transcript_path(old)))
+        self.assertTrue(os.path.exists(f.transcript_path(keep)))
+        self.assertEqual(("applied", 1), (self.load(path)["state"]["status"], self.load(path)["version"]))
+        self.assert_refused(path, 2, "already used")
+
+    def test_version_1_plan_is_still_refused_when_stale(self) -> None:
+        sid = self.factory.session(age=40 * DAY)
+        path = self.save("--older-than", "7d")
+        self.downgrade(path)
+        with open(self.factory.transcript_path(sid), "a") as handle:
+            handle.write("{}\n")
+        self.assert_refused(path, 3)
+        self.assertEqual("saved", self.load(path)["state"]["status"])
+
+    def test_version_1_plan_cannot_express_all(self) -> None:
+        self.factory.session(age=40 * DAY)
+        path = self.save("--all")
+        self.downgrade(path, keep_select_all=True)
+        self.assert_refused(path, 2, "unexpected or missing fields")
+        path = self.save("--all")
+        self.downgrade(path)
+        self.assert_refused(path, 2, "no selector")
+
+    def test_malformed_version_2_plans_are_refused(self) -> None:
+        self.factory.session(age=40 * DAY)
+        good = self.load(self.save("--all"))
+        cutoff = self.load(self.save("--older-than", "7d"))["policy"]["cutoff"]
+        forged = {
+            "missing select_all": lambda d: d["policy"].pop("select_all"),
+            "select_all as a string": lambda d: d["policy"].update(select_all="true"),
+            "select_all as a number": lambda d: d["policy"].update(select_all=1),
+            "select_all as null": lambda d: d["policy"].update(select_all=None),
+            "--all with an age": lambda d: d["policy"].update(older_than_seconds=604800, cutoff=cutoff),
+            "--all with latest N": lambda d: d["policy"].update(keep_latest=1),
+            "--all with a cutoff": lambda d: d["policy"].update(cutoff=cutoff),
+            "no selector": lambda d: d["policy"].update(select_all=False),
+            "zero latest N": lambda d: d["policy"].update(select_all=False, keep_latest=0),
+            "extra policy field": lambda d: d["policy"].update(force=True),
+            "future plan version": lambda d: d.update(version=3),
+            "boolean plan version": lambda d: d.update(version=True),
+        }
+        for index, (name, change) in enumerate(forged.items()):
+            with self.subTest(case=name):
+                document = json.loads(json.dumps(good))
+                change(document)
+                path = self.write(os.path.join(self.plans, f"forged-{index}.json"), "")
+                self.rewrite(path, document)
+                self.assert_refused(path, 2)
+        edited = self.write(os.path.join(self.plans, "edited.json"), "")
+        self.rewrite(edited, dict(good, policy=dict(good["policy"], select_all=False, keep_latest=1)), fix_digest=False)
+        self.assert_refused(edited, 2, "digest mismatch")
+
+    def test_builds_that_only_know_version_1_refuse_version_2_plans(self) -> None:
+        """What a version-1-only build such as 1.1.0 does with a version-2 plan: refuse it, deleting nothing."""
+        sid = self.factory.session(age=40 * DAY)
+        path = self.save("--all")
+        with mock.patch.object(deletion, "PLAN_POLICY_FIELDS", {1: deletion.PLAN_POLICY_FIELDS[1]}):
+            self.assert_refused(path, 2, "unsupported plan version")
+        self.assertEqual(0, self.apply(path)[0])
+        self.assertFalse(os.path.lexists(self.factory.transcript_path(sid)))
+
+
+@requires_posix_deletion
+class SelectAllApplyTests(DeletionCase):
+    """--all plans delete every eligible group in scope, exactly as reviewed, and nothing else."""
+
+    def test_all_plan_deletes_every_eligible_group_and_nothing_else(self) -> None:
+        f = self.factory
+        shared = self.populate_shared_state()
+        child = f.session(age=35 * DAY, subagents=(("c1", 35 * DAY),))
+        old = self.full_session(40 * DAY, continued_in=(child,))
+        recent = f.session(age=2 * DAY, tool_results=(("r.txt", 2 * DAY),))
+        hours = f.session(age=3 * HOUR)
+        active = f.session(age=dt.timedelta(minutes=10))
+        invoking = f.session(age=50 * DAY)
+        background = f.session(age=45 * DAY)
+        f.job("abcd0001", background)
+        malformed = f.session(age=50 * DAY, raw=b"not json\n")
+        blocked = f.session(age=60 * DAY)
+        self.write(os.path.join(f.config, "todos", f"{blocked}-agent.json"), "[]", 60 * DAY)
+        other = f.session(f.project("other"), age=40 * DAY)
+        env = {"CLAUDE_CODE_SESSION_ID": invoking}
+
+        report = self.preview("--all", "--action", "delete", env=env)
+        self.assertEqual({old: "selected", recent: "selected", hours: "selected", blocked: "selected",
+                          active: "protected", invoking: "protected", background: "protected",
+                          malformed: "excluded"}, {g["group_id"]: g["status"] for g in report["groups"]})
+        before = self.everything()
+        path = self.save("--all", "--project", "current", env=env)
+        self.assertEqual(before, self.everything())
+        document = self.load(path)
+        self.assertEqual((True, None, None, None, "current"),
+                         tuple(document["policy"][key] for key in ("select_all", "older_than_seconds", "cutoff",
+                                                                    "keep_latest", "project_mode")))
+        self.assertEqual({old, recent, hours}, {g["group_id"] for g in document["groups"]})
+        self.assertEqual([blocked], [g["group_id"] for g in document["blocked_groups"]])
+        self.assertTrue(all(g["reasons"] == ["all-eligible"] for g in document["groups"]))
+
+        code, out, err = self.apply(path, env=env)
+        self.assertEqual(0, code, out + err)
+        self.assertIn("Policy:   all eligible root groups (--all) · min idle 1 hour", out)
+        doomed = (old, child, recent, hours)
+        after = self.everything()
+        removed = {key for key in before if key not in after}
+        self.assertTrue(removed)
+        for key in removed:
+            self.assertTrue(any(sid in key for sid in doomed), key)
+        for key, value in before.items():
+            if key not in removed:
+                self.assertEqual(value, after[key], key)
+        for sid in doomed:
+            self.assertFalse(os.path.lexists(f.transcript_path(sid)), sid)
+        for sid in (active, invoking, background, malformed, blocked):
+            self.assertTrue(os.path.exists(f.transcript_path(sid)), sid)
+        self.assertTrue(os.path.exists(f.transcript_path(other, f.project("other"))))
+        for item in shared.values():
+            self.assertTrue(os.path.exists(item), item)
+        self.assert_refused(path, 2, "already used", env=env)
+
+    def test_all_projects_plan_spans_projects(self) -> None:
+        f = self.factory
+        other = f.project("other")
+        here = f.session(age=40 * DAY)
+        there = f.session(other, age=30 * DAY)
+        busy_there = f.session(other, age=dt.timedelta(minutes=15))
+        path = self.save("--all", "--project", "all")
+        document = self.load(path)
+        self.assertEqual(("all", True), (document["policy"]["project_mode"], document["policy"]["select_all"]))
+        self.assertEqual({here, there}, {g["group_id"] for g in document["groups"]})
+        # An all-projects plan is not bound to one directory.
+        (code, out, err), calls = self.apply_counting(path, cwd=other)
+        self.assertEqual(0, code, out + err)
+        # Positive control for assert_refused: the counter sees every removal of an applied plan.
+        targets = [t["path"] for g in document["groups"] for t in g["targets"]]
+        self.assertEqual(len(targets), len(calls))
+        self.assertIn("Project:  all projects", out)
+        self.assertFalse(os.path.lexists(f.transcript_path(here)))
+        self.assertFalse(os.path.lexists(f.transcript_path(there, other)))
+        self.assertTrue(os.path.exists(f.transcript_path(busy_there, other)))
+
+    def test_current_project_plan_is_bound_to_its_directory(self) -> None:
+        self.factory.session(age=40 * DAY)
+        path = self.save("--all")
+        self.assert_refused(path, 2, "from the project directory", cwd=self.factory.project("elsewhere"))
+
+
+@requires_posix_deletion
+class SelectAllStalePlanTests(DeletionCase):
+    """Any change to an --all plan's group set or files refuses it, with no deletion call."""
+
+    def planned(self, **kwargs) -> str:
+        self.first = self.full_session(40 * DAY)
+        self.second = self.factory.session(age=5 * DAY)
+        path = self.save("--all", **kwargs)
+        self.assertEqual({self.first, self.second}, {g["group_id"] for g in self.load(path)["groups"]})
+        return path
+
+    def test_a_new_eligible_group_refuses_the_plan(self) -> None:
+        path = self.planned()
+        self.factory.session(age=30 * DAY)  # for example restored from a backup, old timestamps and all
+        self.assert_refused(path, 3, "would now also be deleted")
+
+    def test_a_formerly_protected_group_refuses_the_plan(self) -> None:
+        invoking = self.factory.session(age=50 * DAY)
+        path = self.planned(env={"CLAUDE_CODE_SESSION_ID": invoking})
+        self.assert_refused(path, 3, f"group {invoking} would now also be deleted")
+        code, out, err = self.apply(path, env={"CLAUDE_CODE_SESSION_ID": invoking})
+        self.assertEqual(0, code, out + err)
+        self.assertTrue(os.path.exists(self.factory.transcript_path(invoking)))
+
+    def test_a_group_that_disappeared_refuses_the_plan(self) -> None:
+        path = self.planned()
+        os.unlink(self.factory.transcript_path(self.second))
+        self.assert_refused(path, 3, f"group {self.second} is no longer deletable")
+
+    def test_changed_activity_refuses_the_plan(self) -> None:
+        path = self.planned()
+        set_age(self.factory.transcript_path(self.second), 4 * DAY)  # newer, still eligible under --all
+        self.assert_refused(path, 3, "last activity changed")
+
+    def test_new_activity_that_protects_refuses_the_plan(self) -> None:
+        path = self.planned()
+        with open(self.factory.transcript_path(self.first), "a") as handle:
+            handle.write("{}\n")
+        self.assert_refused(path, 3, "no longer deletable")
+
+    def test_a_changed_target_refuses_the_plan(self) -> None:
+        path = self.planned()
+        result = os.path.join(self.factory.storage_dir(), self.first, "tool-results", "r1.txt")
+        st = os.stat(result)
+        with open(result, "w") as handle:
+            handle.write("z" * st.st_size)
+        os.utime(result, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assert_refused(path, 3, "changed")
+
+    def test_a_new_continuation_refuses_the_plan(self) -> None:
+        path = self.planned()
+        new_child = self.factory.session(age=39 * DAY)
+        transcript = self.factory.transcript_path(self.first)
+        with open(transcript, "a") as handle:
+            handle.write(json.dumps({"type": "continued-in", "continuedInSessionId": new_child,
+                                     "sessionId": self.first}) + "\n")
+        set_age(transcript, 40 * DAY)
+        self.assert_refused(path, 3, "members changed")
+
+    def test_a_new_subagent_refuses_the_plan(self) -> None:
+        path = self.planned()
+        self.write(os.path.join(self.factory.storage_dir(), self.first, "subagents", "agent-new.jsonl"), "{}\n",
+                   40 * DAY)
+        self.assert_refused(path, 3)
+
+    @requires_symlinks
+    def test_a_session_now_running_refuses_the_plan(self) -> None:
+        path = self.planned()
+        fake_process(self.proc, 4100, "91", argv=("claude", "--resume", self.second), cwd=self.tmp)
+        self.assert_refused(path, 3, f"group {self.second} is no longer deletable")
+
+    def test_expired_and_replayed_plans_are_refused(self) -> None:
+        path = self.planned()
+        self.assert_refused(path, 2, "expired", extra=("--now", "2026-10-26T12:00:01Z"))
+        self.assertEqual(0, self.apply(path)[0])
+        self.assert_refused(path, 2, "already used")
+
+
+@requires_posix_deletion
+@requires_symlinks
+class SelectAllProtectionTests(DeletionCase):
+    """Process-scan protections hold under --all, in previews and in saved plans."""
+
+    def test_running_and_possibly_running_groups_are_protected(self) -> None:
+        f = self.factory
+        running = f.session(age=40 * DAY)
+        f.registry(4200, running, "61")
+        fake_process(self.proc, 4200, "61", argv=("claude",), cwd=self.tmp)
+        resumed = f.session(f.project("other"), age=40 * DAY)
+        fake_process(self.proc, 4201, "62", argv=("claude", "--resume", resumed), cwd="/")
+        safe = f.session(age=40 * DAY)
+        report = self.preview("--all", "--project", "all", "--action", "delete")
+        result = {g["group_id"]: (g["status"], tuple(g["reasons"])) for g in report["groups"]}
+        self.assertEqual({running: ("protected", ("running",)), resumed: ("protected", ("possibly-running",)),
+                          safe: ("selected", ("all-eligible",))}, result)
+        document = self.load(self.save("--all", "--project", "all"))
+        self.assertEqual([safe], [g["group_id"] for g in document["groups"]])
+
+    def test_a_claude_process_in_the_project_protects_every_group_there(self) -> None:
+        f = self.factory
+        here = [f.session(age=age * DAY) for age in (10, 20, 30)]
+        elsewhere = f.session(f.project("other"), age=40 * DAY)
+        fake_process(self.proc, 4300, "63", exe="/opt/claude/versions/2.1.316", argv=("claude",),
+                     cwd=f.default_project)
+        report = self.preview("--all", "--project", "all")
+        result = {g["group_id"]: (g["status"], tuple(g["reasons"])) for g in report["groups"]}
+        for sid in here:
+            self.assertEqual(("protected", ("possibly-running",)), result[sid])
+        self.assertEqual(("selected", ("all-eligible",)), result[elsewhere])
+        path = os.path.join(self.plans, "nothing.json")
+        code, out, _ = self.cli("--all", "--action", "delete", "--save-plan", path)
+        self.assertEqual(0, code)
+        self.assertIn("No plan saved", out)
+        self.assertFalse(os.path.exists(path))
+
+
+@requires_posix_deletion
 class PolicyMatrixTests(DeletionCase):
     """End-to-end deletion under several policies against an isolated writable configuration.
 
@@ -794,6 +1145,9 @@ class PolicyMatrixTests(DeletionCase):
         (("--older-than", "24h", "--keep-latest", "2"), DAY, 2, "current"),
         (("--older-than", "7d", "--project", "all"), 7 * DAY, None, "all"),
         (("--keep-latest", "3", "--project", "all"), None, 3, "all"),
+        # --all: no age or rank limit; protection, exclusion, and scope decide alone.
+        (("--all",), None, None, "current"),
+        (("--all", "--project", "all"), None, None, "all"),
     )
 
     def test_policies_delete_exactly_the_expected_groups(self) -> None:
