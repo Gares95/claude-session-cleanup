@@ -1,8 +1,8 @@
 ---
 name: claude-session-cleanup
-description: Preview which local Claude Code sessions a retention policy would select, using age, latest-count, and exact current-project rules, report how Claude Code's own cleanupPeriodDays cleanup is configured, and, on Linux and only after the user explicitly confirms a reviewed saved plan, permanently delete the selected sessions. Use when the user asks which Claude Code sessions are old, wants to see what keeping only recent sessions would affect, asks how much space sessions use, asks when Claude Code deletes transcripts, or explicitly asks to delete old Claude Code sessions. It cannot archive, quarantine, or restore sessions. Do not use for Codex, memory, settings, prompt history, plugins, worktrees, background-agent management, or general cleanup.
+description: Preview which local Claude Code sessions a retention policy would select, using age, latest-count, all-eligible, and exact current-project rules, report how Claude Code's own cleanupPeriodDays cleanup is configured, and, on Linux and only after the user explicitly confirms a reviewed saved plan, permanently delete the selected sessions. Use when the user asks which Claude Code sessions are old, wants to see what keeping only recent sessions would affect, asks how much space sessions use, asks when Claude Code deletes transcripts, wants to see all sessions of a project, or explicitly asks to delete old or all Claude Code sessions. It cannot archive, quarantine, or restore sessions. Do not use for Codex, memory, settings, prompt history, plugins, worktrees, background-agent management, or general cleanup.
 version: 1.1.0
-summary: Preview which local Claude Code sessions an age or keep-latest policy would remove, then permanently delete them on Linux through a reviewed, single-use saved plan. Read-only by default; touches Claude Code session history only. Open source (MIT).
+summary: Preview which local Claude Code sessions an age, keep-latest, or all-eligible policy would remove, then permanently delete them on Linux through a reviewed, single-use saved plan. Read-only by default; touches Claude Code session history only. Open source (MIT).
 license: MIT
 compatibility: Requires Python 3.10+ and a local agent environment with access to the user's Claude Code configuration directory (~/.claude or $CLAUDE_CONFIG_DIR). Previews run on Linux, macOS, and Windows; permanent deletion is Linux-only.
 tags:
@@ -22,6 +22,7 @@ keywords:
 use_cases:
   - Preview which Claude Code conversations are older than a given age
   - Keep only the most recent Claude Code conversations of a project
+  - Preview every eligible Claude Code conversation of a project or of all projects
   - Check how much disk space Claude Code session history uses
   - Explain when Claude Code's own cleanupPeriodDays sweep may delete transcripts
   - Permanently delete old Claude Code conversations on Linux after reviewing a plan
@@ -78,10 +79,17 @@ Choose only these arguments:
   must be older than the cutoff *and* outside the latest N). Latest N counts
   root groups: a session with its subagents and linked continuations counts
   once.
+- "all conversations", "every session" → `--all`. It selects every
+  *eligible* root group in the chosen scope and cannot be combined with
+  `--older-than` or `--keep-latest`. Never use `--older-than 0d`,
+  `--older-than 0h`, or `--keep-latest 0` to mean "everything": they are
+  rejected.
 - Use the default `--project current` unless the user explicitly asks about
-  all projects; then add `--project all`.
+  all projects; then add `--project all`. `--all` chooses how much is
+  selected, `--project` chooses where: `--all` alone covers only the current
+  project, and `--all --project all` covers every project.
 - At least one selector is required. For a vague request ("clean up my
-  sessions"), ask for an age or a count.
+  sessions"), ask for an age, a count, or whether they mean all sessions.
 - Add `--verbose` when the user wants reasons for retained, protected, or
   excluded sessions.
 - Add `--action delete` only when the user asks to delete sessions. "Clean
@@ -93,7 +101,17 @@ Choose only these arguments:
 | "Keep my latest 5 Claude conversations." | Preview `--keep-latest 5`; ask whether the user wants the others deleted |
 | "Delete Claude sessions older than 30 days." | Preview `--older-than 30d --action delete`, then follow "Delete" below |
 | "Delete old Claude conversations for this project." | Ask for an age or a count first; then as above |
+| "Show all conversations for this project." | Preview `--all --project current` (read-only) |
+| "Show all conversations across projects." | Preview `--all --project all` (read-only) |
+| "Delete all conversations." | Ask whether they mean this project or all projects; then preview `--all --project current` or `--all --project all` with `--action delete` and follow "Delete" below |
+| "Delete all conversations in this project." | Preview `--all --project current --action delete`, then follow "Delete" below |
 | "Clean up Claude." | Ask what to clean; this skill only handles session retention |
+
+"All" never means everything on disk. `--all` does not select protected
+groups (this session, running, possibly running, background sessions,
+recently active), excluded groups (unknown or unsafe metadata, links to
+another project), sessions outside the scope, or sessions the script cannot
+discover. Say so when you report an `--all` preview.
 
 Do not invent flags. There is no `--apply`, archive, quarantine, or restore:
 the script rejects `--action delete --apply`, `--action archive`, and
@@ -127,6 +145,10 @@ Claude Code processes through `/proc`. On macOS and Windows the preview
 footer says deletion is unavailable and saving a plan stops with
 `Safety stop: deletion is not supported here`; explain that and stop.
 
+Permanent deletion must be explicit: never infer it from "clean up",
+"tidy", or "show". For "delete all", settle the scope (this project or all
+projects) before saving a plan.
+
 1. Preview with `--action delete --verbose` and the user's policy. Show what
    would be deleted, what cannot be deleted and why (`cannot be deleted:`
    lines), and what is left in place. If the footer says deletion is
@@ -137,9 +159,11 @@ footer says deletion is unavailable and saving a plan stops with
    ```bash
    mkdir -p ~/.cache/claude-session-cleanup
    python3 -I /path/to/temporary/cleanup_sessions.py --older-than 30d --action delete --save-plan ~/.cache/claude-session-cleanup/delete-plan-1.json
+   python3 -I /path/to/temporary/cleanup_sessions.py --all --project current --action delete --save-plan ~/.cache/claude-session-cleanup/delete-all-eligible-plan-1.json
    ```
 
-   The script never overwrites a file: choose a new name if it exists.
+   Use exactly the policy and scope of the preview the user reviewed. The
+   script never overwrites a file: choose a new name if it exists.
 3. Tell the user exactly how many groups, sessions, and files the plan
    deletes, that deletion is permanent with no backup, and ask for explicit
    confirmation. Do not apply without a clear yes to this specific plan.

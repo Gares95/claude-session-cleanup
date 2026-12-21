@@ -9,9 +9,10 @@ Retention previews and reviewed permanent deletion for local Claude Code
 sessions.
 
 `claude-session-cleanup` shows which of your Claude Code sessions a retention
-policy such as "older than 30 days, but keep my latest 10" would select, which
-it keeps and why, and which it refuses to judge because their metadata is
-unknown or unsafe. It also tells you how Claude Code's own `cleanupPeriodDays`
+policy such as "older than 30 days, but keep my latest 10", or "every
+eligible conversation in this project", would select, which it keeps and
+why, and which it refuses to judge because their metadata is unknown or
+unsafe. It also tells you how Claude Code's own `cleanupPeriodDays`
 cleanup is configured, and which sessions you are keeping that it may delete
 anyway. On Linux it can then permanently delete the selected conversations,
 but only through a plan you saved and reviewed.
@@ -67,7 +68,8 @@ exactly what you reviewed.
   subagent transcripts, tool results, checkpoints, per-session environment
   data.
 - Selects sessions with `--older-than` and `--keep-latest`, combined by
-  intersection, for the exact current directory or, explicitly, all projects.
+  intersection, or every eligible session with `--all`, for the exact
+  current directory or, explicitly, all projects.
 - Decides per **root group**: a session plus its subagents and any sessions
   Claude Code links to it (background continuations). Recent activity
   anywhere in a group keeps the whole group.
@@ -87,7 +89,8 @@ exactly what you reviewed.
   reviewed saved plan, after re-checking every file
   ([Permanent deletion](#permanent-deletion)).
 - Prints a terminal preview or the versioned JSON preview shared with
-  `codex-session-cleanup` ([contract/](contract/SPEC.md),
+  `codex-session-cleanup` (schema version 2, a draft of the
+  [shared contract](contract/SPEC.md);
   [docs/json-contract.md](docs/json-contract.md)).
 
 ## Requirements
@@ -155,24 +158,34 @@ claude-session-cleanup --older-than 30d --keep-latest 10 --verbose
 
 # All projects, as JSON for auditing or scripting
 claude-session-cleanup --older-than 90d --project all --json
+
+# Every eligible conversation in this exact directory
+claude-session-cleanup --all --project current
+
+# Every eligible conversation in every project, as JSON
+claude-session-cleanup --all --project all --json
 ```
 
 | Option | Meaning |
 |---|---|
+| `--all` | Select every eligible conversation in the chosen project scope. Protections and exclusions still apply |
 | `--older-than DURATION` | Select groups whose last activity is older than `DURATION` (`48h`, `30d`; whole hours or days) |
 | `--keep-latest N` | Retain the `N` most recently active root groups |
-| `--project current\|all` | `current` (default): the exact current directory only. `all`: every project |
+| `--project current\|all` | The scope. `current` (default): the exact current directory only. `all`: every project |
 | `--min-idle DURATION` | Protect groups with any activity within `DURATION` (default `1h`) |
 | `--json` | Print the JSON report instead of text |
 | `--include-titles` | Include session titles in JSON (omitted by default; titles can contain prompt text) |
 | `--verbose` | List retained, protected, and excluded groups, reasons, and per-kind sizes |
 | `--full-ids` / `--no-titles` | Text-output display options |
 | `--config-dir PATH` | Inspect another Claude Code configuration directory |
-| `--action delete` | Mark selected groups for permanent deletion in the preview (`archive` and `quarantine` are refused) |
+| `--action delete` | The previewed action: show which selected groups a saved plan would permanently delete; deletes nothing (`archive` and `quarantine` are refused) |
 | `--save-plan PATH` | With `--action delete`: write the deletion plan to a new private file |
 | `--apply-plan PATH` | Delete exactly what a saved plan lists, after re-checking; takes no policy options |
 
-At least one of `--older-than` or `--keep-latest` is required for a preview.
+A preview needs a selector: `--all`, or `--older-than` and/or
+`--keep-latest`. `--all` cannot be combined with the other two, and
+`--older-than 0h`, `--older-than 0d`, and `--keep-latest 0` are refused:
+"everything" is always asked for explicitly with `--all`.
 Exit status: 0 success, 1 safety stop or a deletion that stopped part-way, 2
 usage error or unusable plan, 3 stale plan (nothing deleted), 4 plan locked
 by another run.
@@ -207,6 +220,30 @@ Active-session detection is partial; see docs/safety-model.md.
 No changes made.
 ```
 
+## Selecting everything: `--all` and `--project all`
+
+The two are independent:
+
+- `--all` decides **how much** is selected: every eligible conversation
+  instead of those matching an age or a count.
+- `--project` decides **where**: `current` (the default) is the exact
+  directory you run it from; `all` is every project.
+
+| Command | Considers | Selects |
+|---|---|---|
+| `--all` | This directory only | Every eligible group there |
+| `--all --project current` | This directory only | The same, stated explicitly |
+| `--all --project all` | Every discoverable project | Every eligible group anywhere |
+| `--older-than 30d --project all` | Every discoverable project | Groups inactive for 30 days |
+
+"Every eligible group" never includes protected groups (the session you are
+in, running or possibly running sessions, background sessions, anything
+active within `--min-idle`), excluded groups (unknown or unsafe metadata, a
+continuation in another project), sessions outside the scope, or sessions
+the tool cannot discover. `--all` changes none of those rules, and like
+every run it is a read-only preview unless you apply a saved plan. In JSON
+it appears as `"select_all": true` with reason `all-eligible`.
+
 ## Permanent deletion
 
 ```bash
@@ -224,6 +261,20 @@ claude-session-cleanup --older-than 30d --action delete --save-plan .local/delet
 # 4. Apply it from the same directory, within 24 hours
 claude-session-cleanup --apply-plan .local/delete-plan.json
 ```
+
+The same three steps delete every eligible conversation of a project:
+
+```bash
+claude-session-cleanup --all --project current --action delete --verbose
+claude-session-cleanup --all --project current --action delete \
+  --save-plan .local/delete-all-eligible-plan.json
+# Review the plan.
+claude-session-cleanup --apply-plan .local/delete-all-eligible-plan.json
+```
+
+An `--all` plan lists the exact groups that were eligible when you saved
+it. If applying it would select any other group, or no longer select one
+it lists, it is stale and nothing is deleted.
 
 - **What is removed** for each member session of a selected group: its
   transcript and set-aside copies, its `projects/<storage>/<id>/` directory
@@ -268,6 +319,9 @@ These semantics are a shared contract with
   A group counts once however many sessions it contains. Protected groups
   occupy ranks; excluded groups do not, so unknown data can only cause more
   sessions to be kept.
+- **`--all`** selects every group that is neither excluded nor protected
+  (reason `all-eligible`). Nothing is retained, groups are still ranked,
+  and every exclusion and protection applies unchanged.
 - **Statuses** take precedence in this order: excluded, protected, retained,
   selected.
 - **Exact project matching.** The invoking directory is resolved through

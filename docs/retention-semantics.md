@@ -98,6 +98,24 @@ verified and are excluded.
 | Unreadable, empty, or unparseable transcript | `metadata-malformed` |
 | Session id in several projects | `duplicate-session-id` |
 
+## Selecting every eligible group (`--all`)
+
+`--all` (`select_all: true`) selects every in-scope group that is neither
+excluded nor protected, with the reason `all-eligible`
+([SPEC §2.5](../contract/SPEC.md#25-policy-selectors)). It cannot be
+combined with `--older-than` or `--keep-latest`, and zero values of those
+are refused rather than read as "everything".
+
+- Scope is unchanged: `--all` alone uses the exact current directory;
+  `--project all` must be given to consider every project.
+- Exclusion and every protection below are unchanged, so a running or
+  recently active session, the invoking session, a background session, a
+  group with unknown or unsafe metadata, and (in current scope) a group
+  linked to another project are never selected.
+- Groups are ranked as always; nothing is retained.
+- Sessions the tool cannot discover (for example under another
+  `CLAUDE_CONFIG_DIR`) are outside every policy, `--all` included.
+
 ## Claude Code–specific protections
 
 | Reason | Signal |

@@ -74,11 +74,13 @@ entry) when any member has:
 
 ## Saved plans
 
-A plan (`claude-session-cleanup-plan`, version 1, JSON, mode `0600`, never
+A plan (`claude-session-cleanup-plan`, version 2, JSON, mode `0600`, never
 overwrites an existing file, refused inside the configuration directory)
 records:
 
-- the policy with its **absolute** cutoff, scope, and minimum idle period;
+- the policy: its selection mode (`select_all`, true for `--all`), its age
+  and latest-N selectors with the **absolute** cutoff, scope, and minimum
+  idle period;
 - the tool version, platform, PID namespace (`pidDomain`), and the
   configuration directory's path and inode;
 - for each deletable group: members with parents and last activity, every
@@ -88,11 +90,23 @@ records:
 - a SHA-256 digest of all of the above, and a state (`saved`, `applying`,
   `applied`, `failed`).
 
+Plans of version 1 (saved before `--all` existed) are still accepted and
+mean `select_all: false`; every other check applies to them unchanged. A
+version-1 plan cannot express `--all`. Builds that only know version 1
+(1.1.0 and earlier) refuse version-2 plans as an unsupported version,
+deleting nothing.
+
+An `--all` plan lists the groups that were eligible when it was saved.
+Applying it rediscovers every group in its scope and re-evaluates
+`--all`: a group that would now also be selected (for example a session
+that was protected at review time) or that is no longer selectable makes
+the plan stale.
+
 `--apply-plan` refuses the plan, with nothing deleted, when:
 
 | Check | Exit |
 |---|---|
-| Not valid JSON, wrong format or version, digest mismatch, malformed or duplicate targets, path traversal | 2 |
+| Not valid JSON, wrong format or version, digest mismatch, a policy with unexpected fields or inconsistent selectors (`--all` with an age or latest N, or no selector), malformed or duplicate targets, path traversal | 2 |
 | State is not `saved` (replay, interrupted run) | 2 |
 | Saved by another tool version, on another machine or PID namespace, for another configuration directory, from another directory (current scope), more than 24 hours ago, or in the future | 2 |
 | Another run holds the plan's lock | 4 |

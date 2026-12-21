@@ -2,10 +2,18 @@
 
 `--json` prints the shared preview document defined by the cross-agent
 contract: [`contract/SPEC.md`](../contract/SPEC.md) §4 and
-[`contract/preview-v1.schema.json`](../contract/preview-v1.schema.json)
-(`schema: "session-cleanup/preview"`, `schema_version: 1`), shared with
+[`contract/preview-v2.schema.json`](../contract/preview-v2.schema.json)
+(`schema: "session-cleanup/preview"`, `schema_version: 2`), shared with
 `codex-session-cleanup`; read the contract for field definitions, ordering,
-nullability, and the compatibility policy. A preview is never an
+nullability, and the compatibility policy.
+
+Version 2 is a **draft** of the contract: it becomes stable once both tools
+conform ([`compatibility-matrix.md`](../contract/compatibility-matrix.md)).
+It adds `policy.select_all` and the reason `all-eligible` for `--all` and
+changes nothing else ([SPEC §7](../contract/SPEC.md#7-changes-from-version-1)).
+This tool emits version 2 for every preview. Version 1 stays stable and
+unchanged: [`contract/SPEC-v1.md`](../contract/SPEC-v1.md),
+[`contract/preview-v1.schema.json`](../contract/preview-v1.schema.json). A preview is never an
 authorization to delete: deletion needs a saved plan, a separate private
 format described in [safety-model.md](safety-model.md#saved-plans).
 
@@ -18,8 +26,10 @@ This page lists only what is specific to the Claude Code backend.
 | `agent` | `"claude-code"` |
 | `agent_version` | `null`: the tool never runs Claude Code. Versions seen in transcripts are under `extensions.claude_code` |
 | `changes_made` | always `false` (previews never change anything) |
-| `policy.requested_action` | `"delete"` with `--action delete`, otherwise `null` |
+| `policy.select_all` | `true` with `--all` (then `older_than_seconds`, `cutoff`, and `keep_latest` are `null`), otherwise `false` |
+| `policy.requested_action` | `"delete"` with `--action delete` (the previewed action; nothing is deleted), otherwise `null` |
 | `groups[].proposed_action` | `"delete"` for selected groups when delete was requested, otherwise `null` |
+| `groups[].reasons` | Contract reason codes; a group selected by `--all` has exactly `["all-eligible"]` |
 | `policy.min_idle_seconds` | the `--min-idle` guard |
 | `activity_timestamp` | `kind: "derived"`, `conservative: true`, source `max(transcript-mtime, session-artifact-mtimes, message-timestamps)` |
 | `capabilities.actions` | `delete`: `supported: true`, `requires_saved_plan: true`, `reversibility: "irreversible"` on Linux with the process scan available; elsewhere `supported: false` with `unsupported_reason: "blocked-by-safety-requirements"`. `archive` and `quarantine`: unsupported (`not-offered-by-backend`) |
