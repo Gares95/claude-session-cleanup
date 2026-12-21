@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 import unittest
 from unittest import mock
 
@@ -115,6 +116,22 @@ class DeletionCase(IsolatedTestCase):
     def load(self, path: str) -> dict:
         with open(path, encoding="utf-8") as handle:
             return json.load(handle)
+
+    def past_the_recorded_change_time(self, path: str, recorded: os.stat_result) -> None:
+        """Let ``path``'s change time move past the one a plan recorded, keeping its timestamps.
+
+        Kernels stamp change times from a coarse clock (4 ms steps on some
+        Linux systems), so an edit made within the plan's own tick leaves every
+        recorded field equal and no metadata check can see it. A real edit
+        comes long after the plan was saved and reviewed; this makes the test
+        model that instead of depending on how fast it runs.
+        """
+        for _ in range(1000):
+            if os.stat(path).st_ctime_ns != recorded.st_ctime_ns:
+                return
+            time.sleep(0.001)
+            os.utime(path, ns=(recorded.st_atime_ns, recorded.st_mtime_ns))
+        self.fail(f"the change time of {path} never advanced")
 
     def rewrite(self, path: str, document: dict, *, fix_digest: bool = True) -> None:
         if fix_digest:
@@ -513,6 +530,7 @@ class StalePlanTests(DeletionCase):
         with open(result, "w") as handle:
             handle.write("y" * st.st_size)
         os.utime(result, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.past_the_recorded_change_time(result, st)
         self.assert_stale(path)
 
     def test_replaced_file_blocks(self) -> None:
@@ -525,6 +543,7 @@ class StalePlanTests(DeletionCase):
         with open(result, "wb") as handle:
             handle.write(data)
         os.utime(result, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.past_the_recorded_change_time(result, st)
         self.assert_stale(path)
 
     def test_unexpected_file_blocks(self) -> None:
@@ -1005,6 +1024,7 @@ class SelectAllStalePlanTests(DeletionCase):
         with open(result, "w") as handle:
             handle.write("z" * st.st_size)
         os.utime(result, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.past_the_recorded_change_time(result, st)
         self.assert_refused(path, 3, "changed")
 
     def test_a_new_continuation_refuses_the_plan(self) -> None:
