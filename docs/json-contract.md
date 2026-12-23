@@ -7,8 +7,9 @@ contract: [`contract/SPEC.md`](../contract/SPEC.md) §4 and
 `codex-session-cleanup`; read the contract for field definitions, ordering,
 nullability, and the compatibility policy.
 
-Version 2 is a **draft** of the contract: it becomes stable once both tools
-conform ([`compatibility-matrix.md`](../contract/compatibility-matrix.md)).
+Version 2 is **stable**: both tools conformed before it was promoted from
+draft on 2026-12-23
+([`compatibility-matrix.md`](../contract/compatibility-matrix.md)).
 It adds `policy.select_all` and the reason `all-eligible` for `--all` and
 changes nothing else ([SPEC §7](../contract/SPEC.md#7-changes-from-version-1)).
 This tool emits version 2 for every preview. Version 1 stays stable and

@@ -13,7 +13,7 @@ from support import IsolatedTestCase, allow_processes, snapshot_tree
 DAY = dt.timedelta(days=1)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 with open(os.path.join(ROOT, "contract", "preview-v2.schema.json"), encoding="utf-8") as _handle:
-    SCHEMA = json.load(_handle)  # previews follow draft contract version 2
+    SCHEMA = json.load(_handle)  # previews follow contract version 2
 with open(os.path.join(ROOT, "contract", "preview-v1.schema.json"), encoding="utf-8") as _handle:
     SCHEMA_V1 = json.load(_handle)
 

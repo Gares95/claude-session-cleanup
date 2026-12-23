@@ -89,7 +89,7 @@ exactly what you reviewed.
   reviewed saved plan, after re-checking every file
   ([Permanent deletion](#permanent-deletion)).
 - Prints a terminal preview or the versioned JSON preview shared with
-  `codex-session-cleanup` (schema version 2, a draft of the
+  `codex-session-cleanup` (schema version 2 of the
   [shared contract](contract/SPEC.md);
   [docs/json-contract.md](docs/json-contract.md)).
 

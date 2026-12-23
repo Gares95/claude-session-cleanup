@@ -4,7 +4,7 @@ The adapter builds real SessionUnit objects, groups them with the real
 discovery grouping code (descendants become continuation links), and runs
 the real policy engine.
 
-Contract version 2 is a draft; version 1 is stable and frozen. Version-1
+Contract version 2 is stable; version 1 is stable and frozen. Version-1
 fixtures run with ``select_all`` off; version-2 fixtures state it.
 """
 
@@ -144,7 +144,7 @@ class ConformanceTests(IsolatedTestCase):
         self.check_fixtures(cases(1))
 
     def test_version_2_fixtures(self) -> None:
-        """The draft version-2 cases (the all-eligible selector)."""
+        """The version-2 cases (the all-eligible selector)."""
         self.check_fixtures(cases(2))
 
     def test_select_all_fixture_outcome(self) -> None:
@@ -178,14 +178,14 @@ class ContractConsistencyTests(IsolatedTestCase):
         self.assertEqual([item for item in self.registry("SPEC.md") if item[0] != "all-eligible"],
                          self.registry("SPEC-v1.md"))
 
-    def test_spec_is_the_version_2_draft(self) -> None:
+    def test_spec_is_the_stable_version_2(self) -> None:
         with open(os.path.join(CONTRACT, "SPEC.md"), encoding="utf-8") as handle:
             spec = handle.read()
         with open(os.path.join(CONTRACT, "SPEC-v1.md"), encoding="utf-8") as handle:
             spec_v1 = handle.read()
-        self.assertTrue(spec.startswith("# Session cleanup contract, version 2 (draft)\n"))
-        self.assertIn("Status: **draft, version 2.**", spec)
-        self.assertNotIn("stable, version 2", spec)
+        self.assertTrue(spec.startswith("# Session cleanup contract, version 2\n"))
+        self.assertIn("Status: **stable, version 2.**", spec)
+        self.assertNotIn("draft, version 2", spec)
         self.assertTrue(spec_v1.startswith("# Session cleanup contract, version 1\n"))
         self.assertEqual(2, SCHEMA_VERSION)
 
@@ -202,7 +202,7 @@ class ContractConsistencyTests(IsolatedTestCase):
         policy["oneOf"] = v2["properties"]["policy"]["oneOf"]
         self.assertEqual(expected, v2)
         self.assertEqual("session-cleanup/preview-v2.schema.json", v2["$id"])
-        self.assertIn("draft", v2["title"])
+        self.assertIn("draft", v2["title"])  # annotation kept byte-identical at promotion (SPEC §5)
 
     def test_policy_schema_alternatives_are_exclusive(self) -> None:
         schema = load(os.path.join(CONTRACT, "preview-v2.schema.json"))
